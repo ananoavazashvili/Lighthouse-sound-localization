@@ -1,0 +1,10 @@
+Item,Quantity,Part number or model,Role,Status,Notes
+Microcontroller board,1,STM32F411CEU6 Black Pill,Main controller,Confirmed,Exact MCU appears in the CubeMX project and firmware
+Digital MEMS microphone,5,INMP441,Five-microphone acoustic array,Confirmed,Model named in firmware comments and project presentation
+Optional controller,1,ESP32 family,Separate GO voice-trigger/audio-capture experiment,Partially identified,Exact development board variant is not specified
+Stepper motor,,,Steering mechanism,Part number not supplied,Stepper control code exists but exact motor model is not identified in the supplied files
+Stepper driver,,,Drive the steering motor,Part number not supplied,Driver model and current/microstep settings need confirmation
+Water pump,,,Spray actuator,Part number not supplied,Pump appears in project description and firmware control code
+Pump driver or switching stage,,,Switch pump power,Part number not supplied,Electrical interface and protection details need documentation
+Power system,,,Power controller, microphones and actuators,Not documented,Record voltage rails, current capacity and grounding when verified
+Mechanical structure,,,Hold microphone array and sprayer,Not documented,Record dimensions, materials and mounting geometry
