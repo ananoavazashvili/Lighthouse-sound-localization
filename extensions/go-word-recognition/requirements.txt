@@ -1,0 +1,6 @@
+# Install a mutually compatible PyTorch / torchaudio pair for your Python version.
+numpy
+matplotlib
+pyserial
+torch
+torchaudio
