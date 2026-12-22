@@ -1,0 +1,1043 @@
+
+#include "main.h"
+
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <limits.h>
+#include <stdlib.h>
+
+/* ============================================================
+ * CONFIGURATION
+ * ============================================================ */
+
+#define AUDIO_SAMPLE_RATE 16000U
+
+#define DMA_BUFFER_SIZE   2048U
+#define DMA_HALF_SIZE     (DMA_BUFFER_SIZE / 2U)
+
+#define PRINT_INTERVAL_MS 1000U
+#define PRINT_FRAMES      20U
+
+#define LONG_WINDOW_SAMPLES 4096U
+#define HALF_FRAMES         256U
+#define NUM_HALVES          (LONG_WINDOW_SAMPLES / HALF_FRAMES)
+
+/* ============================================================
+ * PERIPHERAL HANDLES
+ * ============================================================ */
+
+UART_HandleTypeDef huart1;
+
+I2S_HandleTypeDef hi2s1;
+I2S_HandleTypeDef hi2s2;
+I2S_HandleTypeDef hi2s3;
+
+DMA_HandleTypeDef hdma_spi1_rx;
+DMA_HandleTypeDef hdma_spi2_rx;
+DMA_HandleTypeDef hdma_spi3_rx;
+
+/* ============================================================
+ * I2S2 DMA BUFFER
+ * ============================================================ */
+
+uint16_t mic_buffer_i2s2[DMA_BUFFER_SIZE];
+
+/* ============================================================
+ * LONG RAW-SIGNAL ANALYSIS
+ * ============================================================ */
+
+static uint32_t long_window_count = 0U;
+
+static int64_t sumA = 0;
+static int64_t sumB = 0;
+
+static int64_t sumSqA = 0;
+static int64_t sumSqB = 0;
+
+static int32_t minA = INT32_MAX;
+static int32_t maxA = INT32_MIN;
+
+static int32_t minB = INT32_MAX;
+static int32_t maxB = INT32_MIN;
+
+/* ============================================================
+ * DMA FLAGS
+ * ============================================================ */
+
+volatile uint8_t dma_half_ready = 0U;
+volatile uint8_t dma_full_ready = 0U;
+volatile uint8_t i2s_error = 0U;
+
+/* ============================================================
+ * FUNCTION PROTOTYPES
+ * ============================================================ */
+
+void SystemClock_Config(void);
+void PeriphCommonClock_Config(void);
+
+static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_I2S2_Init(void);
+
+static int32_t MakeSample(uint16_t high, uint16_t low);
+
+static void AddHalfToLongWindow(uint16_t *buffer);
+static void PrintLongWindowResult(void);
+
+static void PrintI2S2Channels(uint16_t *buffer, uint32_t words);
+
+/* ============================================================
+ * RECONSTRUCT ONE 24-BIT SAMPLE
+ *
+ * STM32 HAL I2S 24-bit reception with a uint16_t DMA buffer
+ * gives us two 16-bit words per I2S slot.
+ * ============================================================ */
+
+static int32_t MakeSample(uint16_t high, uint16_t low)
+{
+    int32_t sample;
+
+    sample = ((int32_t)((int16_t)high) << 16)
+           | (int32_t)low;
+
+    sample >>= 8;
+
+    return sample;
+}
+
+/* ============================================================
+ * ADD ONE DMA HALF TO LONG WINDOW
+ * ============================================================ */
+
+static void AddHalfToLongWindow(uint16_t *buffer)
+{
+    for (uint32_t frame = 0U; frame < HALF_FRAMES; frame++)
+    {
+        uint32_t base = frame * 4U;
+
+        int32_t sampleA = MakeSample(
+            buffer[base + 0U],
+            buffer[base + 1U]
+        );
+
+        int32_t sampleB = MakeSample(
+            buffer[base + 2U],
+            buffer[base + 3U]
+        );
+
+        /* ----- Mic 1 ----- */
+
+        sumA += sampleA;
+
+        sumSqA += (int64_t)sampleA * (int64_t)sampleA;
+
+        if (sampleA < minA)
+        {
+            minA = sampleA;
+        }
+
+        if (sampleA > maxA)
+        {
+            maxA = sampleA;
+        }
+
+        /* ----- Mic 2 ----- */
+
+        sumB += sampleB;
+
+        sumSqB += (int64_t)sampleB * (int64_t)sampleB;
+
+        if (sampleB < minB)
+        {
+            minB = sampleB;
+        }
+
+        if (sampleB > maxB)
+        {
+            maxB = sampleB;
+        }
+
+        long_window_count++;
+    }
+}
+
+/* ============================================================
+ * PRINT LONG WINDOW RESULT
+ * ============================================================ */
+
+static void PrintLongWindowResult(void)
+{
+    if (long_window_count == 0U)
+    {
+        return;
+    }
+
+    double meanA =
+        (double)sumA / (double)long_window_count;
+
+    double meanB =
+        (double)sumB / (double)long_window_count;
+
+    double rmsA =
+        sqrt((double)sumSqA / (double)long_window_count);
+
+    double rmsB =
+        sqrt((double)sumSqB / (double)long_window_count);
+
+    long long absMinA = llabs((long long)minA);
+    long long absMaxA = llabs((long long)maxA);
+
+    long long absMinB = llabs((long long)minB);
+    long long absMaxB = llabs((long long)maxB);
+
+    double peakA =
+        (double)((absMinA > absMaxA) ? absMinA : absMaxA);
+
+    double peakB =
+        (double)((absMinB > absMaxB) ? absMinB : absMaxB);
+
+    printf("\r\n");
+
+    printf("============================================================\r\n");
+    printf("             256 ms RAW SIGNAL ANALYSIS\r\n");
+    printf("============================================================\r\n");
+
+    printf("Samples: %lu\r\n\r\n",
+           (unsigned long)long_window_count);
+
+    printf("MIC 1:\r\n");
+
+    printf("  Mean       = %.2f\r\n", meanA);
+    printf("  RMS        = %.2f\r\n", rmsA);
+    printf("  Min        = %ld\r\n", (long)minA);
+    printf("  Max        = %ld\r\n", (long)maxA);
+    printf("  Peak       = %.2f\r\n", peakA);
+
+    printf("  Normalized = %.6f\r\n",
+           peakA / 8388608.0);
+
+    printf("\r\n");
+
+    printf("MIC 2:\r\n");
+
+    printf("  Mean       = %.2f\r\n", meanB);
+    printf("  RMS        = %.2f\r\n", rmsB);
+    printf("  Min        = %ld\r\n", (long)minB);
+    printf("  Max        = %ld\r\n", (long)maxB);
+    printf("  Peak       = %.2f\r\n", peakB);
+
+    printf("  Normalized = %.6f\r\n",
+           peakB / 8388608.0);
+
+    printf("============================================================\r\n");
+
+    /* Reset for next 256 ms window */
+
+    long_window_count = 0U;
+
+    sumA = 0;
+    sumB = 0;
+
+    sumSqA = 0;
+    sumSqB = 0;
+
+    minA = INT32_MAX;
+    maxA = INT32_MIN;
+
+    minB = INT32_MAX;
+    maxB = INT32_MIN;
+}
+
+/* ============================================================
+ * PRINT I2S2 CHANNELS
+ * ============================================================ */
+
+static void PrintI2S2Channels(uint16_t *buffer, uint32_t words)
+{
+    uint32_t frame;
+
+    uint32_t frames = words / 4U;
+
+    int32_t sampleA;
+    int32_t sampleB;
+
+    int32_t minA = INT32_MAX;
+    int32_t maxA = INT32_MIN;
+
+    int32_t minB = INT32_MAX;
+    int32_t maxB = INT32_MIN;
+
+    int64_t sumA = 0;
+    int64_t sumB = 0;
+
+    double sumSqA = 0.0;
+    double sumSqB = 0.0;
+
+    uint32_t zeroA = 0U;
+    uint32_t zeroB = 0U;
+
+    uint32_t clipA = 0U;
+    uint32_t clipB = 0U;
+
+    uint32_t extremeFrameA = 0U;
+    uint32_t extremeFrameB = 0U;
+
+    int32_t extremeA = 0;
+    int32_t extremeB = 0;
+
+    if (frames > (DMA_HALF_SIZE / 4U))
+    {
+        frames = DMA_HALF_SIZE / 4U;
+    }
+
+    if (frames == 0U)
+    {
+        printf("No frames available.\r\n");
+        return;
+    }
+
+    /* --------------------------------------------------------
+     * READ ALL SAMPLES
+     * -------------------------------------------------------- */
+
+    for (frame = 0U; frame < frames; frame++)
+    {
+        uint32_t base = frame * 4U;
+
+        /* SLOT A = Mic 1 */
+
+        sampleA = MakeSample(
+            buffer[base + 0U],
+            buffer[base + 1U]
+        );
+
+        /* SLOT B = Mic 2 */
+
+        sampleB = MakeSample(
+            buffer[base + 2U],
+            buffer[base + 3U]
+        );
+
+        /* ---------- MIC 1 ---------- */
+
+        if (sampleA < minA)
+        {
+            minA = sampleA;
+        }
+
+        if (sampleA > maxA)
+        {
+            maxA = sampleA;
+        }
+
+        sumA += sampleA;
+
+        sumSqA +=
+            (double)sampleA * (double)sampleA;
+
+        if (sampleA == 0)
+        {
+            zeroA++;
+        }
+
+        /* ---------- MIC 2 ---------- */
+
+        if (sampleB < minB)
+        {
+            minB = sampleB;
+        }
+
+        if (sampleB > maxB)
+        {
+            maxB = sampleB;
+        }
+
+        sumB += sampleB;
+
+        sumSqB +=
+            (double)sampleB * (double)sampleB;
+
+        if (sampleB == 0)
+        {
+            zeroB++;
+        }
+
+        /* ----------------------------------------------------
+         * CHECK FOR EXTREME VALUES
+         * ---------------------------------------------------- */
+
+        if (sampleA <= -8380000 || sampleA >= 8380000)
+        {
+            clipA++;
+
+            int64_t magA =
+                (sampleA < 0)
+                ? -(int64_t)sampleA
+                :  (int64_t)sampleA;
+
+            int64_t extremeMagA =
+                (extremeA < 0)
+                ? -(int64_t)extremeA
+                :  (int64_t)extremeA;
+
+            if (magA > extremeMagA)
+            {
+                extremeA = sampleA;
+                extremeFrameA = frame;
+            }
+        }
+
+        if (sampleB <= -8380000 || sampleB >= 8380000)
+        {
+            clipB++;
+
+            int64_t magB =
+                (sampleB < 0)
+                ? -(int64_t)sampleB
+                :  (int64_t)sampleB;
+
+            int64_t extremeMagB =
+                (extremeB < 0)
+                ? -(int64_t)extremeB
+                :  (int64_t)extremeB;
+
+            if (magB > extremeMagB)
+            {
+                extremeB = sampleB;
+                extremeFrameB = frame;
+            }
+        }
+    }
+
+    /* --------------------------------------------------------
+     * CALCULATE STATISTICS
+     * -------------------------------------------------------- */
+
+    double meanA =
+        (double)sumA / (double)frames;
+
+    double meanB =
+        (double)sumB / (double)frames;
+
+    double rmsA =
+        sqrt(sumSqA / (double)frames);
+
+    double rmsB =
+        sqrt(sumSqB / (double)frames);
+
+    double peakToPeakA =
+        (double)maxA - (double)minA;
+
+    double peakToPeakB =
+        (double)maxB - (double)minB;
+
+    /* --------------------------------------------------------
+     * PRINT
+     * -------------------------------------------------------- */
+
+    printf("\r\n");
+
+    printf("============================================================\r\n");
+    printf("              I2S2 AUDIO QUALITY TEST\r\n");
+    printf("============================================================\r\n");
+
+    printf("Frames analyzed : %lu\r\n",
+           (unsigned long)frames);
+
+    printf("Sample rate     : %lu Hz\r\n",
+           (unsigned long)AUDIO_SAMPLE_RATE);
+
+    printf("Mic 1           : SLOT A\r\n");
+    printf("Mic 2           : SLOT B\r\n");
+
+    /* --------------------------------------------------------
+     * MIC 1
+     * -------------------------------------------------------- */
+
+    printf("\r\n");
+
+    printf("------------------------- MIC 1 ----------------------------\r\n");
+
+    printf("Minimum         : %ld\r\n",
+           (long)minA);
+
+    printf("Maximum         : %ld\r\n",
+           (long)maxA);
+
+    printf("Peak-to-peak    : %.0f\r\n",
+           peakToPeakA);
+
+    printf("Mean            : %.2f\r\n",
+           meanA);
+
+    printf("RMS             : %.2f\r\n",
+           rmsA);
+
+    printf("Zero samples    : %lu / %lu\r\n",
+           (unsigned long)zeroA,
+           (unsigned long)frames);
+
+    /* --------------------------------------------------------
+     * MIC 2
+     * -------------------------------------------------------- */
+
+    printf("\r\n");
+
+    printf("------------------------- MIC 2 ----------------------------\r\n");
+
+    printf("Minimum         : %ld\r\n",
+           (long)minB);
+
+    printf("Maximum         : %ld\r\n",
+           (long)maxB);
+
+    printf("Peak-to-peak    : %.0f\r\n",
+           peakToPeakB);
+
+    printf("Mean            : %.2f\r\n",
+           meanB);
+
+    printf("RMS             : %.2f\r\n",
+           rmsB);
+
+    printf("Zero samples    : %lu / %lu\r\n",
+           (unsigned long)zeroB,
+           (unsigned long)frames);
+
+    /* --------------------------------------------------------
+     * NORMALIZED VALUES
+     *
+     * 24-bit signed range:
+     *
+     * -8388608 ... +8388607
+     * -------------------------------------------------------- */
+
+    printf("\r\n");
+
+    printf("-------------------- NORMALIZED VALUES --------------------\r\n");
+
+    printf("Mic 1 RMS       : %.6f\r\n",
+           rmsA / 8388608.0);
+
+    printf("Mic 2 RMS       : %.6f\r\n",
+           rmsB / 8388608.0);
+
+    printf("Mic 1 peak      : %.6f\r\n",
+           fmax(
+               fabs((double)minA),
+               fabs((double)maxA)
+           ) / 8388608.0);
+
+    printf("Mic 2 peak      : %.6f\r\n",
+           fmax(
+               fabs((double)minB),
+               fabs((double)maxB)
+           ) / 8388608.0);
+
+    /* --------------------------------------------------------
+     * FIRST 20 RECONSTRUCTED SAMPLES
+     * -------------------------------------------------------- */
+
+    printf("\r\n");
+
+    printf("---------------- FIRST 20 AUDIO SAMPLES -------------------\r\n");
+
+    for (frame = 0U;
+         frame < 20U && frame < frames;
+         frame++)
+    {
+        uint32_t base = frame * 4U;
+
+        sampleA = MakeSample(
+            buffer[base + 0U],
+            buffer[base + 1U]
+        );
+
+        sampleB = MakeSample(
+            buffer[base + 2U],
+            buffer[base + 3U]
+        );
+
+        printf(
+            "[%02lu] Mic1=%ld   Mic2=%ld\r\n",
+            (unsigned long)frame,
+            (long)sampleA,
+            (long)sampleB
+        );
+    }
+
+    /* --------------------------------------------------------
+     * EXTREME VALUES
+     * -------------------------------------------------------- */
+
+    printf("\r\n");
+
+    printf("-------------------- EXTREME VALUES -----------------------\r\n");
+
+    printf("Mic 1 near full-scale samples : %lu\r\n",
+           (unsigned long)clipA);
+
+    printf("Mic 2 near full-scale samples : %lu\r\n",
+           (unsigned long)clipB);
+
+    if (clipA > 0U)
+    {
+        uint32_t base = extremeFrameA * 4U;
+
+        printf("\r\n");
+
+        printf("MIC 1 EXTREME SAMPLE\r\n");
+
+        printf("Frame = %lu\r\n",
+               (unsigned long)extremeFrameA);
+
+        printf("Reconstructed = %ld\r\n",
+               (long)extremeA);
+
+        printf("Raw words:\r\n");
+
+        printf("  word[0] = 0x%04X\r\n",
+               buffer[base + 0U]);
+
+        printf("  word[1] = 0x%04X\r\n",
+               buffer[base + 1U]);
+    }
+
+    if (clipB > 0U)
+    {
+        uint32_t base = extremeFrameB * 4U;
+
+        printf("\r\n");
+
+        printf("MIC 2 EXTREME SAMPLE\r\n");
+
+        printf("Frame = %lu\r\n",
+               (unsigned long)extremeFrameB);
+
+        printf("Reconstructed = %ld\r\n",
+               (long)extremeB);
+
+        printf("Raw words:\r\n");
+
+        printf("  word[2] = 0x%04X\r\n",
+               buffer[base + 2U]);
+
+        printf("  word[3] = 0x%04X\r\n",
+               buffer[base + 3U]);
+    }
+
+    printf("\r\n");
+
+    printf("============================================================\r\n");
+}
+
+/* ============================================================
+ * MAIN
+ * ============================================================ */
+
+int main(void)
+{
+    HAL_StatusTypeDef status;
+
+    HAL_Init();
+
+    SystemClock_Config();
+    PeriphCommonClock_Config();
+
+    MX_GPIO_Init();
+    MX_DMA_Init();
+    MX_USART1_UART_Init();
+    MX_I2S2_Init();
+
+    /* --------------------------------------------------------
+     * STARTUP
+     * -------------------------------------------------------- */
+
+    printf("\r\n\r\n");
+
+    printf("============================================================\r\n");
+    printf("             STM32F411 I2S2 MULTI-MIC TEST\r\n");
+    printf("============================================================\r\n");
+
+    printf("\r\n");
+
+    printf("I2S2:\r\n");
+    printf("  Master RX\r\n");
+    printf("  Philips I2S\r\n");
+    printf("  24-bit\r\n");
+    printf("  16 kHz\r\n");
+
+    printf("\r\n");
+
+    printf("DMA buffer = %lu uint16_t words\r\n",
+           (unsigned long)DMA_BUFFER_SIZE);
+
+    printf("\r\n");
+
+    printf("Expected two-slot structure:\r\n");
+    printf("  SLOT A = words 0,1\r\n");
+    printf("  SLOT B = words 2,3\r\n");
+
+    printf("\r\n");
+
+    printf("Start I2S2 DMA...\r\n");
+
+    /* --------------------------------------------------------
+     * START DMA
+     * -------------------------------------------------------- */
+
+    status = HAL_I2S_Receive_DMA(
+        &hi2s2,
+        mic_buffer_i2s2,
+        DMA_BUFFER_SIZE / 2U
+    );
+
+    if (status != HAL_OK)
+    {
+        printf("\r\n");
+
+        printf("ERROR: HAL_I2S_Receive_DMA FAILED\r\n");
+
+        printf("Status = %d\r\n",
+               (int)status);
+
+        Error_Handler();
+    }
+
+    printf("I2S2 DMA STARTED.\r\n");
+
+    printf("\r\n");
+
+    printf("============================================================\r\n");
+    printf("READY\r\n");
+    printf("============================================================\r\n");
+
+    /* --------------------------------------------------------
+     * MAIN LOOP
+     * -------------------------------------------------------- */
+
+    while (1)
+    {
+        if (dma_half_ready)
+        {
+            dma_half_ready = 0U;
+
+            AddHalfToLongWindow(
+                mic_buffer_i2s2
+            );
+
+            if (long_window_count >= LONG_WINDOW_SAMPLES)
+            {
+                PrintLongWindowResult();
+            }
+        }
+
+        if (dma_full_ready)
+        {
+            dma_full_ready = 0U;
+
+            AddHalfToLongWindow(
+                &mic_buffer_i2s2[DMA_HALF_SIZE]
+            );
+
+            if (long_window_count >= LONG_WINDOW_SAMPLES)
+            {
+                PrintLongWindowResult();
+            }
+        }
+
+        if (i2s_error)
+        {
+            i2s_error = 0U;
+
+            printf("\r\n");
+
+            printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\r\n");
+            printf("I2S2 ERROR\r\n");
+            printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\r\n");
+        }
+    }
+}
+
+/* ============================================================
+ * SYSTEM CLOCK
+ * ============================================================ */
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+
+    __HAL_PWR_VOLTAGESCALING_CONFIG(
+        PWR_REGULATOR_VOLTAGE_SCALE1
+    );
+
+    RCC_OscInitStruct.OscillatorType =
+        RCC_OSCILLATORTYPE_HSE;
+
+    RCC_OscInitStruct.HSEState =
+        RCC_HSE_ON;
+
+    RCC_OscInitStruct.PLL.PLLState =
+        RCC_PLL_ON;
+
+    RCC_OscInitStruct.PLL.PLLSource =
+        RCC_PLLSOURCE_HSE;
+
+    RCC_OscInitStruct.PLL.PLLM = 25;
+    RCC_OscInitStruct.PLL.PLLN = 200;
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+    RCC_OscInitStruct.PLL.PLLQ = 4;
+
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType =
+        RCC_CLOCKTYPE_HCLK |
+        RCC_CLOCKTYPE_SYSCLK |
+        RCC_CLOCKTYPE_PCLK1 |
+        RCC_CLOCKTYPE_PCLK2;
+
+    RCC_ClkInitStruct.SYSCLKSource =
+        RCC_SYSCLKSOURCE_PLLCLK;
+
+    RCC_ClkInitStruct.AHBCLKDivider =
+        RCC_SYSCLK_DIV1;
+
+    RCC_ClkInitStruct.APB1CLKDivider =
+        RCC_HCLK_DIV2;
+
+    RCC_ClkInitStruct.APB2CLKDivider =
+        RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(
+            &RCC_ClkInitStruct,
+            FLASH_LATENCY_3
+        ) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * I2S PERIPHERAL CLOCK
+ * ============================================================ */
+
+void PeriphCommonClock_Config(void)
+{
+    RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+    PeriphClkInit.PeriphClockSelection =
+        RCC_PERIPHCLK_I2S;
+
+    PeriphClkInit.PLLI2S.PLLI2SN = 192;
+    PeriphClkInit.PLLI2S.PLLI2SM = 25;
+    PeriphClkInit.PLLI2S.PLLI2SR = 2;
+
+    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit)
+        != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * I2S2
+ * ============================================================ */
+
+static void MX_I2S2_Init(void)
+{
+    hi2s2.Instance = SPI2;
+
+    hi2s2.Init.Mode =
+        I2S_MODE_MASTER_RX;
+
+    hi2s2.Init.Standard =
+        I2S_STANDARD_PHILIPS;
+
+    hi2s2.Init.DataFormat =
+        I2S_DATAFORMAT_24B;
+
+    hi2s2.Init.MCLKOutput =
+        I2S_MCLKOUTPUT_DISABLE;
+
+    hi2s2.Init.AudioFreq =
+        I2S_AUDIOFREQ_16K;
+
+    hi2s2.Init.CPOL =
+        I2S_CPOL_LOW;
+
+    hi2s2.Init.ClockSource =
+        I2S_CLOCK_PLL;
+
+    hi2s2.Init.FullDuplexMode =
+        I2S_FULLDUPLEXMODE_DISABLE;
+
+    if (HAL_I2S_Init(&hi2s2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * USART1
+ * ============================================================ */
+
+static void MX_USART1_UART_Init(void)
+{
+    huart1.Instance = USART1;
+
+    huart1.Init.BaudRate = 115200;
+
+    huart1.Init.WordLength =
+        UART_WORDLENGTH_8B;
+
+    huart1.Init.StopBits =
+        UART_STOPBITS_1;
+
+    huart1.Init.Parity =
+        UART_PARITY_NONE;
+
+    huart1.Init.Mode =
+        UART_MODE_TX_RX;
+
+    huart1.Init.HwFlowCtl =
+        UART_HWCONTROL_NONE;
+
+    huart1.Init.OverSampling =
+        UART_OVERSAMPLING_16;
+
+    if (HAL_UART_Init(&huart1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * DMA
+ * ============================================================ */
+
+static void MX_DMA_Init(void)
+{
+    __HAL_RCC_DMA1_CLK_ENABLE();
+    __HAL_RCC_DMA2_CLK_ENABLE();
+
+    HAL_NVIC_SetPriority(
+        DMA1_Stream3_IRQn,
+        0,
+        0
+    );
+
+    HAL_NVIC_EnableIRQ(
+        DMA1_Stream3_IRQn
+    );
+}
+
+/* ============================================================
+ * GPIO
+ * ============================================================ */
+
+static void MX_GPIO_Init(void)
+{
+    __HAL_RCC_GPIOH_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+}
+
+/* ============================================================
+ * DMA HALF CALLBACK
+ * ============================================================ */
+
+void HAL_I2S_RxHalfCpltCallback(
+    I2S_HandleTypeDef *hi2s
+)
+{
+    if (hi2s->Instance == SPI2)
+    {
+        dma_half_ready = 1U;
+    }
+}
+
+/* ============================================================
+ * DMA COMPLETE CALLBACK
+ * ============================================================ */
+
+void HAL_I2S_RxCpltCallback(
+    I2S_HandleTypeDef *hi2s
+)
+{
+    if (hi2s->Instance == SPI2)
+    {
+        dma_full_ready = 1U;
+    }
+}
+
+/* ============================================================
+ * I2S ERROR
+ * ============================================================ */
+
+void HAL_I2S_ErrorCallback(
+    I2S_HandleTypeDef *hi2s
+)
+{
+    if (hi2s->Instance == SPI2)
+    {
+        i2s_error = 1U;
+    }
+}
+
+/* ============================================================
+ * printf -> UART1
+ * ============================================================ */
+
+int _write(
+    int file,
+    char *ptr,
+    int len
+)
+{
+    (void)file;
+
+    HAL_UART_Transmit(
+        &huart1,
+        (uint8_t *)ptr,
+        (uint16_t)len,
+        HAL_MAX_DELAY
+    );
+
+    return len;
+}
+
+/* ============================================================
+ * ERROR HANDLER
+ * ============================================================ */
+
+void Error_Handler(void)
+{
+    __disable_irq();
+
+    while (1)
+    {
+    }
+}
+
+/* ============================================================
+ * ASSERT FAILED
+ * ============================================================ */
+
+#ifdef USE_FULL_ASSERT
+
+void assert_failed(uint8_t *file, uint32_t line)
+{
+    (void)file;
+    (void)line;
+}
+
+#endif

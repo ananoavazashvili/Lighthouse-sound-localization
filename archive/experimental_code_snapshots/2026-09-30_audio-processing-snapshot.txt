@@ -1,0 +1,2066 @@
+#include "main.h"
+
+#include <stdio.h>
+#include <stdint.h>
+#include <math.h>
+
+/* ============================================================
+ * CONFIGURATION
+ * ============================================================ */
+#define WAVEFORM_SAMPLES              1024U
+#define WAVEFORM_TRIGGER_THRESHOLD    250000.0f
+
+#define HP_CUTOFF_HZ                  100.0f
+#define AUDIO_SAMPLE_RATE             16000U
+
+#define GCC_LOW_FREQ_HZ              300.0f
+#define GCC_HIGH_FREQ_HZ            7000.0f
+
+#define DMA_BUFFER_SIZE               2048U
+#define DMA_HALF_SIZE                 (DMA_BUFFER_SIZE / 2U)
+#define HALF_FRAMES                   256U
+
+#define GCC_FFT_SIZE                 1024U
+#define GCC_MAX_LAG_SAMPLES          8
+#define GCC_EPSILON                  1.0e-12f
+
+#define GCC_EVENT_PRE_SAMPLES        192U
+#define GCC_EVENT_POST_SAMPLES       320U
+#define GCC_EVENT_WINDOW_SAMPLES     (GCC_EVENT_PRE_SAMPLES + GCC_EVENT_POST_SAMPLES)
+
+#define GCC_MIN_PEAK_PROMINENCE  0.05f
+
+#define DOA_NUM_MICS              5U
+#define DOA_ANGLE_STEP_DEG       1.0f
+#define DOA_NUM_ANGLES           360U
+#define DOA_MIC_RADIUS_M         0.085f
+#define TDOA_CONSISTENCY_THRESHOLD 1.0f
+#define MIC1_MIC2_DISTANCE_M  0.09994f
+#define MIC1_MIC3_DISTANCE_M  0.09994f
+#define MIC1_MIC4_DISTANCE_M  0.17180f
+#define MIC1_MIC5_DISTANCE_M  0.17180f
+
+#define MIC2_MIC3_DISTANCE_M  0.17180f
+#define MIC2_MIC4_DISTANCE_M  0.09994f
+#define MIC2_MIC5_DISTANCE_M  0.17180f
+
+#define MIC3_MIC4_DISTANCE_M  0.17180f
+#define MIC3_MIC5_DISTANCE_M  0.09994f
+
+#define MIC4_MIC5_DISTANCE_M  0.09994f
+#define MIC5_ANGLE_DEG           0.0f
+#define MIC3_ANGLE_DEG           72.0f
+#define MIC1_ANGLE_DEG           144.0f
+#define MIC2_ANGLE_DEG           216.0f
+#define MIC4_ANGLE_DEG           288.0f
+
+#define SOUND_SPEED_MPS             343.0f
+/* ============================================================
+ * CLAP DETECTOR
+ * ============================================================ */
+#define CLAP_PEAK_THRESHOLD       120000.0f
+#define CLAP_ACTIVITY_THRESHOLD   30000.0f
+#define CLAP_MIN_ACTIVE_MICS      2U
+#define CLAP_DETECT_MICS          4U
+#define CLAP_MIN_ACTIVE_SAMPLES   8U
+#define CLAP_REARM_QUIET_BLOCKS   6U
+#define CLAP_MIN_RMS              15000.0f
+#define CLAP_MAX_ACTIVE_SAMPLES   80U
+#define CLAP_BURST_THRESHOLD      50000.0f
+#define CLAP_MIN_BURST_SAMPLES    3U
+#define CLAP_MAX_BURST_SAMPLES    40U
+
+#define MIN_PAIR_PEAK 0.10f
+
+/* ============================================================
+ * PERIPHERAL HANDLES
+ * ============================================================ */
+
+UART_HandleTypeDef huart1;
+
+I2S_HandleTypeDef hi2s1;
+I2S_HandleTypeDef hi2s2;
+I2S_HandleTypeDef hi2s3;
+
+DMA_HandleTypeDef hdma_spi1_rx;
+DMA_HandleTypeDef hdma_spi2_rx;
+DMA_HandleTypeDef hdma_spi3_rx;
+
+/* ============================================================
+ * I2S DMA BUFFERS
+ * ============================================================ */
+
+uint16_t mic_buffer_i2s2[DMA_BUFFER_SIZE];
+uint16_t mic_buffer_i2s3[DMA_BUFFER_SIZE];
+uint16_t mic_buffer_i2s1[DMA_BUFFER_SIZE];
+
+/* ============================================================
+ * HIGH-PASS FILTER
+ * ============================================================ */
+
+typedef struct
+{
+    float alpha;
+    float previous_input;
+    float previous_output;
+    uint8_t initialized;
+} HighPassFilter;
+
+static HighPassFilter hp_mic1;
+static HighPassFilter hp_mic2;
+static HighPassFilter hp_mic3;
+static HighPassFilter hp_mic4;
+static HighPassFilter hp_mic5;
+
+/* ============================================================
+ * 5-MIC PROCESSING BLOCK
+ * ============================================================ */
+
+static float mic_block[5][HALF_FRAMES];
+/* ============================================================
+ * WAVEFORM CAPTURE
+ * ============================================================ */
+
+static float waveform_mic1[WAVEFORM_SAMPLES];
+static float waveform_mic2[WAVEFORM_SAMPLES];
+static float waveform_mic3[WAVEFORM_SAMPLES];
+static float waveform_mic4[WAVEFORM_SAMPLES];
+static float waveform_mic5[WAVEFORM_SAMPLES];
+
+static uint32_t waveform_index = 0U;
+static uint8_t waveform_capture_active = 0U;
+static uint8_t waveform_capture_done = 0U;
+static uint8_t waveform_printed = 0U;
+static uint32_t clap_quiet_blocks = 0U;
+static uint32_t waveform_peak_sample = 0U;
+
+#define PRETRIGGER_SAMPLES 256U
+
+static float pretrigger_mic1[PRETRIGGER_SAMPLES];
+static float pretrigger_mic2[PRETRIGGER_SAMPLES];
+static float pretrigger_mic3[PRETRIGGER_SAMPLES];
+static float pretrigger_mic4[PRETRIGGER_SAMPLES];
+static float pretrigger_mic5[PRETRIGGER_SAMPLES];
+
+static const float doa_mic_x[DOA_NUM_MICS] =
+{
+    -0.07228f,   // Mic 1: 144°
+    -0.07228f,   // Mic 2: 216°
+     0.02763f,   // Mic 3: 72°
+     0.02763f,   // Mic 4: 288°
+     0.08935f    // Mic 5: 0°
+};
+
+static const float doa_mic_y[DOA_NUM_MICS] =
+{
+     0.05248f,   // Mic 1: 144°
+    -0.05248f,   // Mic 2: 216°
+     0.08499f,   // Mic 3: 72°
+    -0.08499f,   // Mic 4: 288°
+     0.00000f    // Mic 5: 0°
+};
+static float GetTDOAConsistencyError(uint32_t a, uint32_t b, uint32_t c);
+static float doa_lag[DOA_NUM_MICS][DOA_NUM_MICS];
+static float doa_peak[DOA_NUM_MICS][DOA_NUM_MICS];
+static uint8_t doa_pair_valid[DOA_NUM_MICS][DOA_NUM_MICS];
+/* ============================================================
+ * GCC-PHAT WORKING BUFFERS
+ * ============================================================ */
+
+static float gcc_fft_mic1[2U * GCC_FFT_SIZE];
+static float gcc_fft_mic2[2U * GCC_FFT_SIZE];
+static float gcc_cross_spectrum[2U * GCC_FFT_SIZE];
+
+/* ============================================================
+ * I2S STREAM SYNCHRONIZATION
+ * ============================================================ */
+
+static int32_t i2s3_to_i2s2_offset = 0;
+static int32_t i2s1_to_i2s2_offset = 0;
+
+static uint32_t i2s2_block_count = 0U;
+static uint32_t i2s3_block_count = 0U;
+static uint32_t i2s1_block_count = 0U;
+/* ============================================================
+ * DMA FLAGS
+ * ============================================================ */
+
+volatile uint8_t i2s2_half_ready = 0U;
+volatile uint8_t i2s2_full_ready = 0U;
+
+volatile uint8_t i2s3_half_ready = 0U;
+volatile uint8_t i2s3_full_ready = 0U;
+
+volatile uint8_t i2s1_half_ready = 0U;
+volatile uint8_t i2s1_full_ready = 0U;
+
+volatile uint8_t i2s_error = 0U;
+
+/* ============================================================
+ * FUNCTION PROTOTYPES
+ * ============================================================ */
+
+void SystemClock_Config(void);
+void PeriphCommonClock_Config(void);
+
+static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_I2S2_Init(void);
+static void MX_I2S3_Init(void);
+static void MX_I2S1_Init(void);
+static void AnalyzeCapturedWaveform(void);
+static void CheckTDOAConsistency(void);
+static void CalculateDOA(void);
+
+static int32_t MakeSample(uint16_t high,uint16_t low)
+{
+    int32_t sample=((int32_t)((int16_t)high)<<16)|(int32_t)low;
+    return sample>>8;
+}
+
+static void HighPassFilter_Init(HighPassFilter *filter,float cutoff_hz,float sample_rate)
+{
+    float dt=1.0f/sample_rate;
+    float rc=1.0f/(2.0f*3.14159265358979323846f*cutoff_hz);
+    filter->alpha=rc/(rc+dt);
+    filter->previous_input=0.0f;
+    filter->previous_output=0.0f;
+    filter->initialized=0U;
+}
+
+static float HighPassFilter_Process(HighPassFilter *filter,float input)
+{
+    float output;
+    if(!filter->initialized){
+        filter->previous_input=input;
+        filter->previous_output=0.0f;
+        filter->initialized=1U;
+        return 0.0f;
+    }
+    output=filter->alpha*(filter->previous_output+input-filter->previous_input);
+    filter->previous_input=input;
+    filter->previous_output=output;
+    return output;
+}
+
+/* ============================================================
+ * PREPARE ONE SYNCHRONIZED 256-SAMPLE BLOCK
+ *
+ * I2S2:
+ *   Mic 1 = words 0,1
+ *   Mic 2 = words 2,3
+ *
+ * I2S3:
+ *   Mic 3 = words 0,1
+ *   Mic 4 = words 2,3
+ *
+ * I2S1:
+ *   Mic 5 = words 0,1
+ *   (one microphone, 2 uint16_t words per sample)
+ * ============================================================ */
+
+static void PrepareMicBlock(uint16_t *buf2,uint16_t *buf3,uint16_t *buf1)
+{
+    for(uint32_t frame=0U;frame<HALF_FRAMES;frame++){
+        uint32_t base2=frame*4U;
+        uint32_t base3=frame*4U;
+        uint32_t base1=frame*2U;
+        int32_t raw1=MakeSample(buf2[base2],buf2[base2+1U]);
+        int32_t raw2=MakeSample(buf2[base2+2U],buf2[base2+3U]);
+        int32_t raw3=MakeSample(buf3[base3],buf3[base3+1U]);
+        int32_t raw4=MakeSample(buf3[base3+2U],buf3[base3+3U]);
+        int32_t raw5=MakeSample(buf1[base1],buf1[base1+1U]);
+        mic_block[0][frame]=HighPassFilter_Process(&hp_mic1,(float)raw1);
+        mic_block[1][frame]=HighPassFilter_Process(&hp_mic2,(float)raw2);
+        mic_block[2][frame]=HighPassFilter_Process(&hp_mic3,(float)raw3);
+        mic_block[3][frame]=HighPassFilter_Process(&hp_mic4,(float)raw4);
+        mic_block[4][frame]=HighPassFilter_Process(&hp_mic5,(float)raw5);
+    }
+}
+static void AnalyzeCapturedWaveform(void)
+{
+    float energy_before = 0.0f;
+    float energy_0_8ms = 0.0f;
+    float energy_8_24ms = 0.0f;
+    float energy_24_56ms = 0.0f;
+
+    float peak_value = 0.0f;
+    uint32_t peak_sample = 0U;
+
+    /* -------------------------------------------------
+       1. Find the strongest absolute sample
+       across all 5 microphones
+       ------------------------------------------------- */
+    for (uint32_t n = 0; n < WAVEFORM_SAMPLES; n++)
+    {
+        for (uint32_t m = 0; m < 5U; m++)
+        {
+            float x;
+
+            switch (m)
+            {
+                case 0: x = (float)waveform_mic1[n]; break;
+                case 1: x = (float)waveform_mic2[n]; break;
+                case 2: x = (float)waveform_mic3[n]; break;
+                case 3: x = (float)waveform_mic4[n]; break;
+                default: x = (float)waveform_mic5[n]; break;
+            }
+
+            if (fabsf(x) > peak_value)
+            {
+                peak_value = fabsf(x);
+                peak_sample = n;
+            }
+        }
+    }
+
+    /* -------------------------------------------------
+       2. Measure energy relative to the peak
+       ------------------------------------------------- */
+    for (uint32_t n = 0; n < WAVEFORM_SAMPLES; n++)
+    {
+        float sum_sq = 0.0f;
+
+        for (uint32_t m = 0; m < 5U; m++)
+        {
+            float x;
+
+            switch (m)
+            {
+                case 0: x = (float)waveform_mic1[n]; break;
+                case 1: x = (float)waveform_mic2[n]; break;
+                case 2: x = (float)waveform_mic3[n]; break;
+                case 3: x = (float)waveform_mic4[n]; break;
+                default: x = (float)waveform_mic5[n]; break;
+            }
+
+            sum_sq += x * x;
+        }
+
+        /*
+         * 16 kHz:
+         * 8 ms  = 128 samples
+         * 24 ms = 384 samples
+         * 56 ms = 896 samples
+         */
+
+        if (n < peak_sample)
+        {
+            energy_before += sum_sq;
+        }
+        else if (n < peak_sample + 128U)
+        {
+            energy_0_8ms += sum_sq;
+        }
+        else if (n < peak_sample + 384U)
+        {
+            energy_8_24ms += sum_sq;
+        }
+        else if (n < peak_sample + 896U)
+        {
+            energy_24_56ms += sum_sq;
+        }
+    }
+
+    float total_energy =
+        energy_before +
+        energy_0_8ms +
+        energy_8_24ms +
+        energy_24_56ms;
+
+    printf("\r\n");
+    printf("========== EVENT FEATURES ==========\r\n");
+    printf("Peak sample       = %lu\r\n",
+           (unsigned long)peak_sample);
+
+    printf("Peak amplitude    = %.0f\r\n",
+           peak_value);
+    waveform_peak_sample = peak_sample;
+    if (total_energy > 0.0f)
+    {
+        printf("Before peak       = %.1f %%\r\n",
+               100.0f * energy_before / total_energy);
+
+        printf("0-8 ms            = %.1f %%\r\n",
+               100.0f * energy_0_8ms / total_energy);
+
+        printf("8-24 ms           = %.1f %%\r\n",
+               100.0f * energy_8_24ms / total_energy);
+
+        printf("24-56 ms          = %.1f %%\r\n",
+               100.0f * energy_24_56ms / total_energy);
+    }
+
+    printf("====================================\r\n");
+}
+/* ============================================================
+ * SIMPLE RADIX-2 COMPLEX FFT
+ *
+ * data format:
+ * data[2*k]     = real
+ * data[2*k + 1] = imaginary
+ *
+ * inverse = 0 -> forward FFT
+ * inverse = 1 -> inverse FFT
+ * ============================================================ */
+
+static void FFT(float *data, uint32_t n, uint8_t inverse)
+{
+    uint32_t i;
+    uint32_t j;
+    uint32_t bit;
+
+    /* --------------------------------------------------------
+     * Bit-reversal permutation
+     * -------------------------------------------------------- */
+
+    j = 0U;
+
+    for (i = 1U; i < n; i++)
+    {
+        bit = n >> 1U;
+
+        while (j & bit)
+        {
+            j ^= bit;
+            bit >>= 1U;
+        }
+
+        j ^= bit;
+
+        if (i < j)
+        {
+            float temp;
+
+            temp = data[2U * i];
+            data[2U * i] = data[2U * j];
+            data[2U * j] = temp;
+
+            temp = data[2U * i + 1U];
+            data[2U * i + 1U] = data[2U * j + 1U];
+            data[2U * j + 1U] = temp;
+        }
+    }
+
+    /* --------------------------------------------------------
+     * FFT stages
+     * -------------------------------------------------------- */
+
+    for (uint32_t len = 2U; len <= n; len <<= 1U)
+    {
+        float angle;
+        float wlen_real;
+        float wlen_imag;
+
+        if (inverse)
+        {
+            angle = 2.0f * (float)M_PI / (float)len;
+        }
+        else
+        {
+            angle = -2.0f * (float)M_PI / (float)len;
+        }
+
+        wlen_real = cosf(angle);
+        wlen_imag = sinf(angle);
+
+        for (uint32_t i0 = 0U; i0 < n; i0 += len)
+        {
+            float w_real = 1.0f;
+            float w_imag = 0.0f;
+
+            uint32_t half_len = len >> 1U;
+
+            for (uint32_t j0 = 0U; j0 < half_len; j0++)
+            {
+                uint32_t even_index = 2U * (i0 + j0);
+                uint32_t odd_index  = 2U * (i0 + j0 + half_len);
+
+                float even_real = data[even_index];
+                float even_imag = data[even_index + 1U];
+
+                float odd_real = data[odd_index];
+                float odd_imag = data[odd_index + 1U];
+
+                float temp_real =
+                    w_real * odd_real - w_imag * odd_imag;
+
+                float temp_imag =
+                    w_real * odd_imag + w_imag * odd_real;
+
+                data[even_index] =
+                    even_real + temp_real;
+
+                data[even_index + 1U] =
+                    even_imag + temp_imag;
+
+                data[odd_index] =
+                    even_real - temp_real;
+
+                data[odd_index + 1U] =
+                    even_imag - temp_imag;
+
+                /* Update twiddle factor */
+
+                float next_w_real =
+                    w_real * wlen_real - w_imag * wlen_imag;
+
+                float next_w_imag =
+                    w_real * wlen_imag + w_imag * wlen_real;
+
+                w_real = next_w_real;
+                w_imag = next_w_imag;
+            }
+        }
+    }
+
+    /* --------------------------------------------------------
+     * Normalize inverse FFT
+     * -------------------------------------------------------- */
+
+    if (inverse)
+    {
+        float scale = 1.0f / (float)n;
+
+        for (i = 0U; i < 2U * n; i++)
+        {
+            data[i] *= scale;
+        }
+    }
+}
+
+/* ============================================================
+ * GCC-PHAT
+ *
+ * Mic 1 -> Mic 2
+ *
+ * Positive lag means:
+ *     Mic 2 receives the sound later than Mic 1.
+ *
+ * Negative lag means:
+ *     Mic 2 receives the sound earlier than Mic 1.
+ * ============================================================ */
+
+static void GCCPHAT_Pair( const float *signal_a, const float *signal_b, float distance_m,
+    uint32_t mic_a, uint32_t mic_b, const char *pair_name)
+{
+    /* --------------------------------------------------------
+     * 1. Extract event-centered waveform
+     *
+     * Use:
+     *     64 samples before peak
+     *     192 samples after peak
+     *
+     * Total = 256 samples
+     *
+     * Remaining FFT samples are zero-padded.
+     * -------------------------------------------------------- */
+    /* Reset this pair for the current event. */
+    doa_pair_valid[mic_a][mic_b] = 0U;
+    doa_pair_valid[mic_b][mic_a] = 0U;
+
+    doa_lag[mic_a][mic_b] = 0.0f;
+    doa_lag[mic_b][mic_a] = 0.0f;
+
+    doa_peak[mic_a][mic_b] = 0.0f;
+    doa_peak[mic_b][mic_a] = 0.0f;
+
+    uint32_t start_sample;
+
+    if (waveform_peak_sample >= GCC_EVENT_PRE_SAMPLES)
+    {
+        start_sample =
+            waveform_peak_sample - GCC_EVENT_PRE_SAMPLES;
+    }
+    else
+    {
+        start_sample = 0U;
+    }
+
+    uint32_t available_samples =
+        WAVEFORM_SAMPLES - start_sample;
+
+    uint32_t copy_samples =
+        GCC_EVENT_WINDOW_SAMPLES;
+
+    if (copy_samples > available_samples)
+    {
+        copy_samples = available_samples;
+    }
+
+    /* Clear entire FFT buffers first */
+    for (uint32_t n = 0U; n < GCC_FFT_SIZE; n++)
+    {
+        gcc_fft_mic1[2U * n] = 0.0f;
+        gcc_fft_mic1[2U * n + 1U] = 0.0f;
+
+        gcc_fft_mic2[2U * n] = 0.0f;
+        gcc_fft_mic2[2U * n + 1U] = 0.0f;
+    }
+
+    /* Copy event window into beginning of FFT buffers */
+    for (uint32_t n = 0U; n < copy_samples; n++)
+    {
+        uint32_t source_index = start_sample + n;
+
+        /* Hann window */
+        float window =
+            0.5f * (1.0f -
+                    cosf(2.0f * (float)M_PI *
+                         (float)n /
+                         (float)(copy_samples - 1U)));
+
+        gcc_fft_mic1[2U * n] =
+            signal_a[source_index] * window;
+
+        gcc_fft_mic1[2U * n + 1U] =
+            0.0f;
+
+        gcc_fft_mic2[2U * n] =
+            signal_b[source_index] * window;
+
+        gcc_fft_mic2[2U * n + 1U] =
+            0.0f;
+    }
+    printf("GCC event window: peak=%lu, start=%lu, samples=%lu\r\n",
+           (unsigned long)waveform_peak_sample,
+           (unsigned long)start_sample,
+           (unsigned long)copy_samples);
+
+    /* --------------------------------------------------------
+     * 2. FFT both microphones
+     * -------------------------------------------------------- */
+
+    FFT(gcc_fft_mic1, GCC_FFT_SIZE, 0U);
+    FFT(gcc_fft_mic2, GCC_FFT_SIZE, 0U);
+
+    /* --------------------------------------------------------
+     * 3. GCC-PHAT cross spectrum
+     *
+     * G = conj(Xa) * Xb
+     *
+     * Positive lag means:
+     *     signal_b arrives later than signal_a
+     * -------------------------------------------------------- */
+
+    for (uint32_t k = 0U; k < GCC_FFT_SIZE; k++)
+    {
+        float freq = ((float)k * (float)AUDIO_SAMPLE_RATE)
+                   / (float)GCC_FFT_SIZE;
+
+        float positive_freq =
+            (k <= GCC_FFT_SIZE / 2U)
+            ? freq
+            : (float)AUDIO_SAMPLE_RATE - freq;
+
+        if (positive_freq < GCC_LOW_FREQ_HZ ||
+            positive_freq > GCC_HIGH_FREQ_HZ)
+        {
+            gcc_cross_spectrum[2U * k] = 0.0f;
+            gcc_cross_spectrum[2U * k + 1U] = 0.0f;
+            continue;
+        }
+
+        float xa_real = gcc_fft_mic1[2U * k];
+        float xa_imag = gcc_fft_mic1[2U * k + 1U];
+
+        float xb_real = gcc_fft_mic2[2U * k];
+        float xb_imag = gcc_fft_mic2[2U * k + 1U];
+
+        /* conj(Xa) * Xb */
+        float cross_real =
+            xa_real * xb_real +
+            xa_imag * xb_imag;
+
+        float cross_imag =
+            xa_real * xb_imag -
+            xa_imag * xb_real;
+
+        float magnitude =
+            sqrtf(
+                cross_real * cross_real +
+                cross_imag * cross_imag
+            );
+
+        if (magnitude > GCC_EPSILON)
+        {
+            gcc_cross_spectrum[2U * k] =
+                cross_real / magnitude;
+
+            gcc_cross_spectrum[2U * k + 1U] =
+                cross_imag / magnitude;
+        }
+        else
+        {
+            gcc_cross_spectrum[2U * k] = 0.0f;
+            gcc_cross_spectrum[2U * k + 1U] = 0.0f;
+        }
+    }
+
+    /* --------------------------------------------------------
+     * 4. Remove DC
+     * -------------------------------------------------------- */
+
+    gcc_cross_spectrum[0] = 0.0f;
+    gcc_cross_spectrum[1] = 0.0f;
+
+    /* --------------------------------------------------------
+     * 5. Inverse FFT
+     * -------------------------------------------------------- */
+
+    FFT(
+        gcc_cross_spectrum,
+        GCC_FFT_SIZE,
+        1U
+    );
+
+    /* --------------------------------------------------------
+     * 6. Calculate physical maximum delay for this pair
+     * -------------------------------------------------------- */
+
+    float max_physical_lag =
+        (distance_m / SOUND_SPEED_MPS) *
+        (float)AUDIO_SAMPLE_RATE;
+
+    uint32_t max_lag_samples =
+        (uint32_t)ceilf(max_physical_lag);
+
+    if (max_lag_samples > GCC_MAX_LAG_SAMPLES)
+    {
+        max_lag_samples = GCC_MAX_LAG_SAMPLES;
+    }
+
+    int32_t search_limit = (int)ceilf(max_physical_lag);
+
+    if (search_limit > GCC_MAX_LAG_SAMPLES)
+    {
+        search_limit = GCC_MAX_LAG_SAMPLES;
+    }
+
+    /* --------------------------------------------------------
+     * 7. Search physically possible delays
+     * -------------------------------------------------------- */
+    int32_t best_lag = 0;
+    float best_value = 0.0f;
+    float best_signed_value = 0.0f;
+    float best_left_value = 0.0f;
+    float best_right_value = 0.0f;
+
+    for (int32_t lag = -search_limit;  lag <= search_limit; lag++)
+    {
+        uint32_t index;
+
+        if (lag >= 0)
+        {
+            index = (uint32_t)lag;
+        }
+        else
+        {
+            index = GCC_FFT_SIZE + lag;
+        }
+
+        float correlation =
+            gcc_cross_spectrum[2U * index];
+
+        printf("    Lag %+ld = %.6f\r\n",
+               (long)lag,
+               correlation);
+
+        /*
+         * GCC-PHAT peak selection:
+         * choose the strongest POSITIVE correlation.
+         */
+        if (correlation > best_value)
+        {
+            best_value = correlation;
+            best_signed_value = correlation;
+            best_lag = lag;
+
+            /* Save the immediate neighbors of this peak */
+            if (lag > -search_limit)
+            {
+                uint32_t left_index;
+
+                if (lag - 1 >= 0)
+                    left_index = (uint32_t)(lag - 1);
+                else
+                    left_index = GCC_FFT_SIZE + (lag - 1);
+
+                best_left_value = gcc_cross_spectrum[2U * left_index];
+            }
+            else
+            {
+                best_left_value = correlation;
+            }
+
+            if (lag < search_limit)
+            {
+                uint32_t right_index;
+
+                if (lag + 1 >= 0)
+                    right_index = (uint32_t)(lag + 1);
+                else
+                    right_index = GCC_FFT_SIZE + (lag + 1);
+
+                best_right_value = gcc_cross_spectrum[2U * right_index];
+            }
+            else
+            {
+                best_right_value = correlation;
+            }
+        }
+    }
+    /* --------------------------------------------------------
+     * 8. Check whether the GCC peak is actually isolated
+     * -------------------------------------------------------- */
+
+    if (best_lag > -search_limit && best_lag < search_limit)
+    {
+        float neighbor_max = fmaxf(best_left_value, best_right_value);
+        float peak_prominence = best_value - neighbor_max;
+
+        printf("    Peak prominence = %.6f\r\n", peak_prominence);
+
+        if (peak_prominence < 0.05f)
+        {
+            printf("    REJECT: weak/unclear GCC peak\r\n");
+            return;
+        }
+    }
+    /* --------------------------------------------------------
+     * 7b. Sub-sample parabolic interpolation
+     * -------------------------------------------------------- */
+
+    float refined_lag = (float)best_lag;
+
+    if (fabsf(refined_lag) > max_physical_lag - 0.75f)
+    {
+        printf("    REJECT: peak too close to physical boundary\r\n");
+        return;
+    }
+
+    if (best_lag > -search_limit &&
+        best_lag < search_limit)
+    {
+        uint32_t index_center;
+
+        if (best_lag >= 0)
+        {
+            index_center = (uint32_t)best_lag;
+        }
+        else
+        {
+            index_center = GCC_FFT_SIZE + best_lag;
+        }
+
+        uint32_t index_left;
+        uint32_t index_right;
+
+        if (index_center == 0U)
+        {
+            index_left = GCC_FFT_SIZE - 1U;
+        }
+        else
+        {
+            index_left = index_center - 1U;
+        }
+
+        if (index_center == (GCC_FFT_SIZE - 1U))
+        {
+            index_right = 0U;
+        }
+        else
+        {
+            index_right = index_center + 1U;
+        }
+
+        float y1 = gcc_cross_spectrum[2U * index_left];
+        float y2 = gcc_cross_spectrum[2U * index_center];
+        float y3 = gcc_cross_spectrum[2U * index_right];
+
+        float denominator = y1 - 2.0f * y2 + y3;
+
+        if (fabsf(denominator) > GCC_EPSILON)
+        {
+            float delta =
+                0.5f * (y1 - y3) / denominator;
+
+            /* Limit interpolation to half a sample */
+            if (delta > 0.5f)
+            {
+                delta = 0.5f;
+            }
+            else if (delta < -0.5f)
+            {
+                delta = -0.5f;
+            }
+
+            refined_lag += delta;
+        }
+    }
+
+    /* --------------------------------------------------------
+     * 8. Convert delay to time
+     * -------------------------------------------------------- */
+
+    float delay_seconds =
+        refined_lag /
+        (float)AUDIO_SAMPLE_RATE;
+
+    float delay_microseconds =
+        delay_seconds * 1000000.0f;
+
+    /* --------------------------------------------------------
+     * 9. Print result
+     * -------------------------------------------------------- */
+
+    printf("\r\n");
+    printf("------------------------------------------------------------\r\n");
+    printf("GCC-PHAT: %s\r\n", pair_name);
+    printf("------------------------------------------------------------\r\n");
+
+    printf("Mic spacing       = %.2f m\r\n",
+           distance_m);
+
+    printf("Maximum physical  = %.2f samples\r\n",
+           max_physical_lag);
+
+    printf("Search range      = -%ld ... +%ld samples\r\n",
+           (long)search_limit,
+           (long)search_limit);
+
+    printf("Best lag          = %.3f samples\r\n",
+           refined_lag);
+    doa_lag[mic_a][mic_b] = refined_lag;
+    doa_lag[mic_b][mic_a] = -refined_lag;
+    doa_peak[mic_a][mic_b] = best_value;
+    doa_peak[mic_b][mic_a] = best_value;
+
+    doa_pair_valid[mic_a][mic_b] =
+        (best_value >= MIN_PAIR_PEAK) ? 1U : 0U;
+
+    doa_pair_valid[mic_b][mic_a] =
+        doa_pair_valid[mic_a][mic_b];
+
+    printf("TDOA              = %.2f us\r\n",
+           delay_microseconds);
+
+    printf("GCC-PHAT peak     = %.6f\r\n",
+           best_signed_value);
+    printf("------------------------------------------------------------\r\n");
+}
+/* ============================================================
+ * PROCESS ONE 256-SAMPLE BLOCK
+ * ============================================================ */
+
+static void ProcessWaveformBlock(void)
+{
+    float block_peak = 0.0f;
+    uint32_t active_mics = 0U;
+    uint32_t quiet_mics = 0U;
+    uint32_t burst_mics = 0U;
+
+    /*
+     * Check each microphone separately.
+     * A single noisy microphone cannot trigger the detector.
+     */
+    for (uint32_t m = 0U; m < CLAP_DETECT_MICS; m++)
+    {
+        float mic_peak = 0.0f;
+        float sum_sq = 0.0f;
+        uint32_t active_samples = 0U;
+        uint32_t burst_samples = 0U;
+
+        for (uint32_t i = 0U; i < HALF_FRAMES; i++)
+        {
+            float magnitude = fabsf(mic_block[m][i]);
+
+            sum_sq += magnitude * magnitude;
+
+            if (magnitude > mic_peak)
+            {
+                mic_peak = magnitude;
+            }
+
+            if (magnitude >= CLAP_ACTIVITY_THRESHOLD)
+            {
+                active_samples++;
+            }
+            if (magnitude >= CLAP_BURST_THRESHOLD)
+            {
+                burst_samples++;
+            }
+        }
+
+        float mic_rms = sqrtf(sum_sq / (float)HALF_FRAMES);
+
+        if (mic_peak > block_peak)
+        {
+            block_peak = mic_peak;
+        }
+
+        if (mic_peak >= CLAP_PEAK_THRESHOLD &&
+            mic_rms >= CLAP_MIN_RMS &&
+            active_samples >= CLAP_MIN_ACTIVE_SAMPLES &&
+            active_samples <= CLAP_MAX_ACTIVE_SAMPLES)
+        {
+            active_mics++;
+        }
+        if (burst_samples >= CLAP_MIN_BURST_SAMPLES &&
+            burst_samples <= CLAP_MAX_BURST_SAMPLES)
+        {
+            burst_mics++;
+        }
+        if (mic_peak < CLAP_ACTIVITY_THRESHOLD)
+        {
+            quiet_mics++;
+        }
+    }
+
+    /*
+     * After a capture, do NOT immediately re-arm.
+     * Wait until all five microphones have been quiet for
+     * several consecutive 256-sample blocks.
+     */
+    if (waveform_capture_done)
+    {
+        if (quiet_mics == CLAP_DETECT_MICS)
+        {
+            clap_quiet_blocks++;
+
+            if (clap_quiet_blocks >= CLAP_REARM_QUIET_BLOCKS)
+            {
+                waveform_capture_done = 0U;
+                waveform_printed = 0U;
+                clap_quiet_blocks = 0U;
+
+                printf("Detector re-armed.\r\n");
+            }
+        }
+        else
+        {
+            clap_quiet_blocks = 0U;
+        }
+
+        return;
+    }
+
+    if (!waveform_capture_active &&
+        block_peak >= CLAP_PEAK_THRESHOLD &&
+        active_mics >= CLAP_MIN_ACTIVE_MICS &&
+        burst_mics >= CLAP_MIN_ACTIVE_MICS)
+    {
+        waveform_capture_active = 1U;
+
+        /* First 256 samples = block immediately before the trigger block */
+        for (uint32_t i = 0U; i < HALF_FRAMES; i++)
+        {
+            waveform_mic1[i] = pretrigger_mic1[i];
+            waveform_mic2[i] = pretrigger_mic2[i];
+            waveform_mic3[i] = pretrigger_mic3[i];
+            waveform_mic4[i] = pretrigger_mic4[i];
+            waveform_mic5[i] = pretrigger_mic5[i];
+        }
+
+        waveform_index = HALF_FRAMES;
+        clap_quiet_blocks = 0U;
+        printf("\r\n");
+        printf("============================================================\r\n");
+        printf("                    CLAP DETECTED\r\n");
+        printf("============================================================\r\n");
+        printf("Peak        = %.0f\r\n", block_peak);
+        printf("Active mics = %lu / 5\r\n",
+               (unsigned long)active_mics);
+        printf("Burst mics  = %lu / 5\r\n",
+               (unsigned long)burst_mics);
+        printf("Capturing 1024 samples...\r\n");
+    }
+
+    /*
+     * Store the trigger block and the following blocks.
+     * 4 x 256 = 1024 samples = 64 ms.
+     */
+    if (waveform_capture_active)
+    {
+        for (uint32_t i = 0U;
+             i < HALF_FRAMES && waveform_index < WAVEFORM_SAMPLES;
+             i++)
+        {
+            waveform_mic1[waveform_index] = mic_block[0][i];
+            waveform_mic2[waveform_index] = mic_block[1][i];
+            waveform_mic3[waveform_index] = mic_block[2][i];
+            waveform_mic4[waveform_index] = mic_block[3][i];
+            waveform_mic5[waveform_index] = mic_block[4][i];
+
+            waveform_index++;
+        }
+
+        if (waveform_index >= WAVEFORM_SAMPLES)
+        {
+            waveform_capture_active = 0U;
+            waveform_capture_done = 1U;
+            clap_quiet_blocks = 0U;
+
+            printf("1024 samples captured.\r\n");
+            printf("Waiting for silence before re-arming...\r\n");
+        }
+    }
+    /* Save the current block for the next trigger */
+            if (!waveform_capture_active && !waveform_capture_done)
+            {
+                for (uint32_t i = 0U; i < HALF_FRAMES; i++)
+                {
+                    pretrigger_mic1[i] = mic_block[0][i];
+                    pretrigger_mic2[i] = mic_block[1][i];
+                    pretrigger_mic3[i] = mic_block[2][i];
+                    pretrigger_mic4[i] = mic_block[3][i];
+                    pretrigger_mic5[i] = mic_block[4][i];
+                }
+            }
+}
+
+static void PrintWaveform(void)
+{
+    printf("\r\n");
+    printf("============================================================\r\n");
+    printf("                 5-MIC WAVEFORM CAPTURE\r\n");
+    printf("============================================================\r\n");
+    printf("Samples: %lu\r\n", (unsigned long)WAVEFORM_SAMPLES);
+    printf("Sample rate: %lu Hz\r\n",
+           (unsigned long)AUDIO_SAMPLE_RATE);
+    printf("Duration: %.3f seconds\r\n",
+           (float)WAVEFORM_SAMPLES / (float)AUDIO_SAMPLE_RATE);
+    printf("\r\n");
+
+    printf("Sample,Mic1,Mic2,Mic3,Mic4,Mic5\r\n");
+
+    for (uint32_t i = 0U; i < WAVEFORM_SAMPLES; i++)
+    {
+        printf("%lu,%.0f,%.0f,%.0f,%.0f,%.0f\r\n",
+               (unsigned long)i,
+               waveform_mic1[i],
+               waveform_mic2[i],
+               waveform_mic3[i],
+               waveform_mic4[i],
+               waveform_mic5[i]);
+    }
+
+    printf("============================================================\r\n");
+}
+
+static int32_t MeasureWaveformDelay(
+    const float *a,
+    const float *b,
+    uint32_t samples,
+    int32_t max_lag
+)
+{
+    float best_corr = -1.0e30f;
+    int32_t best_lag = 0;
+
+    for (int32_t lag = -max_lag; lag <= max_lag; lag++)
+    {
+        float sum_ab = 0.0f;
+        float sum_a2 = 0.0f;
+        float sum_b2 = 0.0f;
+
+        uint32_t start_a = 0U;
+        uint32_t start_b = 0U;
+        uint32_t count = samples;
+
+        if (lag > 0)
+        {
+            start_b = (uint32_t)lag;
+            count = samples - start_b;
+        }
+        else if (lag < 0)
+        {
+            start_a = (uint32_t)(-lag);
+            count = samples - start_a;
+        }
+
+        for (uint32_t n = 0U; n < count; n++)
+        {
+            float x = a[start_a + n];
+            float y = b[start_b + n];
+
+            sum_ab += x * y;
+            sum_a2 += x * x;
+            sum_b2 += y * y;
+        }
+
+        float denominator = sqrtf(sum_a2 * sum_b2);
+
+        if (denominator > 1.0e-12f)
+        {
+            float corr = sum_ab / denominator;
+
+            if (corr > best_corr)
+            {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+    }
+
+    printf("Best delay = %ld samples (corr = %.4f)\r\n",
+           (long)best_lag,
+           best_corr);
+
+    return best_lag;
+}
+
+/* ============================================================
+ * MAIN
+ * ============================================================ */
+
+int main(void)
+{
+    HAL_StatusTypeDef status;
+
+    HAL_Init();
+
+    SystemClock_Config();
+    PeriphCommonClock_Config();
+
+    MX_GPIO_Init();
+    MX_DMA_Init();
+    MX_USART1_UART_Init();
+    MX_I2S1_Init();
+    MX_I2S2_Init();
+    MX_I2S3_Init();
+
+    HighPassFilter_Init(&hp_mic1, HP_CUTOFF_HZ, (float)AUDIO_SAMPLE_RATE);
+    HighPassFilter_Init(&hp_mic2, HP_CUTOFF_HZ, (float)AUDIO_SAMPLE_RATE);
+    HighPassFilter_Init(&hp_mic3, HP_CUTOFF_HZ, (float)AUDIO_SAMPLE_RATE);
+    HighPassFilter_Init(&hp_mic4, HP_CUTOFF_HZ, (float)AUDIO_SAMPLE_RATE);
+    HighPassFilter_Init(&hp_mic5, HP_CUTOFF_HZ, (float)AUDIO_SAMPLE_RATE);
+
+    printf("\r\n\r\n");
+    printf("============================================================\r\n");
+    printf("             STM32F411 5-MIC WAVEFORM TEST\r\n");
+    printf("============================================================\r\n");
+    printf("I2S1 = Mic 5\r\n");
+    printf("I2S2 = Mic 1 + Mic 2\r\n");
+    printf("I2S3 = Mic 3 + Mic 4\r\n");
+    printf("24-bit I2S, 16 kHz\r\n");
+    printf("Processing block = %lu samples (%.3f ms)\r\n",
+           (unsigned long)HALF_FRAMES,
+           1000.0f * (float)HALF_FRAMES / (float)AUDIO_SAMPLE_RATE);
+    printf("Capture length   = %lu samples (%.3f s)\r\n",
+           (unsigned long)WAVEFORM_SAMPLES,
+           (float)WAVEFORM_SAMPLES / (float)AUDIO_SAMPLE_RATE);
+    printf("============================================================\r\n");
+
+    /* I2S2 supplies BCLK/WS to I2S3. Never run both as masters. */
+    /* 1. Arm BOTH Slave peripherals FIRST. They sit silently waiting for external clocks. */
+        status = HAL_I2S_Receive_DMA(&hi2s3, mic_buffer_i2s3, DMA_BUFFER_SIZE);
+        if(status != HAL_OK) { printf("ERROR: I2S3 DMA START FAILED\r\n"); Error_Handler(); }
+
+        status = HAL_I2S_Receive_DMA(&hi2s1, mic_buffer_i2s1, DMA_BUFFER_SIZE);
+        if(status != HAL_OK) { printf("ERROR: I2S1 DMA START FAILED\r\n"); Error_Handler(); }
+
+        /* 2. Tiny delay to let the Slave DMA engines settle into listening mode */
+        HAL_Delay(10);
+
+        /* 3. Start the Master peripheral LAST. This triggers the hardware BCLK/WS lines. */
+        status = HAL_I2S_Receive_DMA(&hi2s2, mic_buffer_i2s2, DMA_BUFFER_SIZE);
+        if(status != HAL_OK) { printf("ERROR: I2S2 DMA START FAILED\r\n"); Error_Handler(); }
+        /* 4. Flush any junk samples collected during the power-on settle period */
+           HAL_Delay(200);
+           i2s2_half_ready = 0U; i2s2_full_ready = 0U;
+           i2s3_half_ready = 0U; i2s3_full_ready = 0U;
+           i2s1_half_ready = 0U; i2s1_full_ready = 0U;
+    printf("I2S2 MASTER + I2S3 SLAVE + I2S1 MASTER DMA STARTED.\r\n");
+    printf("READY - clap or make a loud sound.\r\n");
+
+    while (1)
+    {
+    	static uint32_t heartbeat = 0;
+    	heartbeat++;
+    	if (heartbeat > 500000)
+    	{
+    	    printf("DEBUG -> I2S2_H: %d | I2S3_H: %d | M1_Val: %.0f | M3_Val: %.0f\r\n",
+    	           i2s2_half_ready,
+    	           i2s3_half_ready,
+    	           mic_block[0][50],
+    	           mic_block[2][50]);
+    	    heartbeat = 0;
+    	}
+        if(i2s2_half_ready&&i2s3_half_ready)
+        {
+            i2s2_half_ready=0U;
+            i2s3_half_ready=0U;
+            i2s1_half_ready = 0U;
+
+            i2s2_block_count++;
+            i2s3_block_count++;
+            i2s1_block_count++;
+
+            PrepareMicBlock(
+                mic_buffer_i2s2,
+                mic_buffer_i2s3,
+                mic_buffer_i2s1
+            );
+
+            ProcessWaveformBlock();
+        }
+
+        if(i2s2_full_ready&&i2s3_full_ready)
+        {
+            i2s2_full_ready=0U;
+            i2s3_full_ready=0U;
+            i2s1_full_ready = 0U;
+
+            i2s2_block_count++;
+            i2s3_block_count++;
+            i2s1_block_count++;
+
+            PrepareMicBlock(
+                &mic_buffer_i2s2[DMA_HALF_SIZE],
+                &mic_buffer_i2s3[DMA_HALF_SIZE],
+                &mic_buffer_i2s1[DMA_HALF_SIZE]
+            );
+
+            ProcessWaveformBlock();
+        }
+        if (waveform_capture_done && !waveform_printed)
+        {
+            waveform_printed = 1U;
+            printf("\r\n");
+            printf("============================================================\r\n");
+            printf("             REAL I2S STREAM SYNC TEST\r\n");
+            printf("============================================================\r\n");
+
+            printf("I2S2 vs I2S3 (Mic1 vs Mic3):\r\n");
+            i2s3_to_i2s2_offset =
+                MeasureWaveformDelay(
+                    waveform_mic1,
+                    waveform_mic3,
+                    WAVEFORM_SAMPLES,
+                    8
+                );
+
+            printf("I2S2 vs I2S1 (Mic1 vs Mic5):\r\n");
+            i2s1_to_i2s2_offset =
+                MeasureWaveformDelay(
+                    waveform_mic1,
+                    waveform_mic5,
+                    WAVEFORM_SAMPLES,
+                    8
+                );
+
+            printf("============================================================\r\n");
+            printf(">>> ANALYZING WAVEFORM <<<\r\n");
+
+            AnalyzeCapturedWaveform();
+
+            printf("\r\n");
+            printf("========================================\r\n");
+            printf("        GCC-PHAT ALL 10 PAIRS\r\n");
+            printf("========================================\r\n");
+
+            GCCPHAT_Pair(waveform_mic1, waveform_mic2,
+                         MIC1_MIC2_DISTANCE_M, 0U, 1U,
+                         "MIC 1 <-> MIC 2");
+
+            GCCPHAT_Pair(waveform_mic1, waveform_mic3,
+                         MIC1_MIC3_DISTANCE_M, 0U, 2U,
+                         "MIC 1 <-> MIC 3");
+
+            GCCPHAT_Pair(waveform_mic1, waveform_mic4,
+                         MIC1_MIC4_DISTANCE_M, 0U, 3U,
+                         "MIC 1 <-> MIC 4");
+
+//            GCCPHAT_Pair(waveform_mic1, waveform_mic5,
+//                         MIC1_MIC5_DISTANCE_M, 0U, 4U,
+//                         "MIC 1 <-> MIC 5");
+
+            GCCPHAT_Pair(waveform_mic2, waveform_mic3,
+                         MIC2_MIC3_DISTANCE_M, 1U, 2U,
+                         "MIC 2 <-> MIC 3");
+
+            GCCPHAT_Pair(waveform_mic2, waveform_mic4,
+                         MIC2_MIC4_DISTANCE_M, 1U, 3U,
+                         "MIC 2 <-> MIC 4");
+
+//            GCCPHAT_Pair(waveform_mic2, waveform_mic5,
+//                         MIC2_MIC5_DISTANCE_M, 1U, 4U,
+//                         "MIC 2 <-> MIC 5");
+
+            GCCPHAT_Pair(waveform_mic3, waveform_mic4,
+                         MIC3_MIC4_DISTANCE_M, 2U, 3U,
+                         "MIC 3 <-> MIC 4");
+
+//            GCCPHAT_Pair(waveform_mic3, waveform_mic5,
+//                         MIC3_MIC5_DISTANCE_M, 2U, 4U,
+//                         "MIC 3 <-> MIC 5");
+
+//            GCCPHAT_Pair(waveform_mic4, waveform_mic5,
+//                         MIC4_MIC5_DISTANCE_M, 3U, 4U,
+//                         "MIC 4 <-> MIC 5");
+
+            CheckTDOAConsistency();
+            printf("\r\nVALID PAIRS:\r\n");
+
+            for (uint32_t a = 0; a < DOA_NUM_MICS; a++)
+            {
+                for (uint32_t b = a + 1; b < DOA_NUM_MICS; b++)
+                {
+                    printf("M%d-M%d: peak=%.3f  lag=%.3f  %s\r\n",
+                           (int)(a + 1U),
+                           (int)(b + 1U),
+                           doa_peak[a][b],
+                           doa_lag[a][b],
+                           doa_pair_valid[a][b] ? "VALID" : "REJECTED");
+                }
+            }
+
+            CalculateDOA();
+            printf("========================================\r\n");
+                                 printf("        GCC-PHAT TEST FINISHED\r\n");
+                                 printf("========================================\r\n");
+
+                                 printf(">>> ABOUT TO PRINT WAVEFORM <<<\r\n");
+         //   PrintWaveform();
+
+            printf(">>> WAVEFORM PRINT FINISHED <<<\r\n");
+        }
+        if (i2s_error)
+        {
+            i2s_error = 0U;
+
+            printf("\r\n");
+            printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\r\n");
+            printf("I2S ERROR\r\n");
+            printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\r\n");
+        }
+    }
+}
+
+static float GetTDOAConsistencyError(uint32_t a,
+                                     uint32_t b,
+                                     uint32_t c)
+{
+    /*
+     * For a consistent set of TDOAs:
+     *
+     * TDOA(a,c) = TDOA(a,b) + TDOA(b,c)
+     */
+
+    float direct = doa_lag[a][c];
+
+    float via_b =
+        doa_lag[a][b] +
+        doa_lag[b][c];
+
+    return fabsf(direct - via_b);
+}
+
+static void CheckTDOAConsistency(void)
+{
+    const float threshold = TDOA_CONSISTENCY_THRESHOLD;
+
+    /*
+     * Check all 10 possible microphone triangles.
+     *
+     * For every triangle:
+     *
+     *     TDOA(a,c) = TDOA(a,b) + TDOA(b,c)
+     *
+     * If the triangle is inconsistent, reject the weakest
+     * of its three pair measurements.
+     *
+     * Repeat until no inconsistent triangle remains.
+     */
+
+    for (uint32_t pass = 0U; pass < 4U; pass++)
+    {
+        uint8_t changed = 0U;
+
+        for (uint32_t a = 0U; a < DOA_NUM_MICS - 2U; a++)
+        {
+            for (uint32_t b = a + 1U; b < DOA_NUM_MICS - 1U; b++)
+            {
+                for (uint32_t c = b + 1U; c < DOA_NUM_MICS; c++)
+                {
+                    /*
+                     * Only test a triangle if all three edges
+                     * are currently valid.
+                     */
+                    if (!doa_pair_valid[a][b] ||
+                        !doa_pair_valid[b][c] ||
+                        !doa_pair_valid[a][c])
+                    {
+                        continue;
+                    }
+
+                    float error =
+                        GetTDOAConsistencyError(a, b, c);
+
+                    if (error > threshold)
+                    {
+                        /*
+                         * Reject the weakest of the three
+                         * pair measurements.
+                         */
+                        if (doa_peak[a][c] <= doa_peak[a][b] &&
+                            doa_peak[a][c] <= doa_peak[b][c])
+                        {
+                            doa_pair_valid[a][c] = 0U;
+                            doa_pair_valid[c][a] = 0U;
+
+                            printf("TDOA reject: M%d-M%d "
+                                   "(triangle M%d-M%d-M%d, error=%.3f)\r\n",
+                                   (int)(a + 1U), (int)(c + 1U),
+                                   (int)(a + 1U), (int)(b + 1U), (int)(c + 1U),
+                                   error);
+                        }
+                        else if (doa_peak[a][b] <= doa_peak[b][c])
+                        {
+                            doa_pair_valid[a][b] = 0U;
+                            doa_pair_valid[b][a] = 0U;
+
+                            printf("TDOA reject: M%d-M%d "
+                                   "(triangle M%d-M%d-M%d, error=%.3f)\r\n",
+                                   (int)(a + 1U), (int)(b + 1U),
+                                   (int)(a + 1U), (int)(b + 1U), (int)(c + 1U),
+                                   error);
+                        }
+                        else
+                        {
+                            doa_pair_valid[b][c] = 0U;
+                            doa_pair_valid[c][b] = 0U;
+
+                            printf("TDOA reject: M%d-M%d "
+                                   "(triangle M%d-M%d-M%d, error=%.3f)\r\n",
+                                   (int)(b + 1U), (int)(c + 1U),
+                                   (int)(a + 1U), (int)(b + 1U), (int)(c + 1U),
+                                   error);
+                        }
+
+                        changed = 1U;
+                    }
+                }
+            }
+        }
+
+        /*
+         * Nothing else was rejected, so the remaining
+         * TDOAs are mutually consistent.
+         */
+        if (!changed)
+        {
+            break;
+        }
+    }
+}
+static void CalculateDOA(void)
+{
+    float best_angle_deg = 0.0f;
+    float best_error = 1.0e30f;
+    uint32_t valid_pair_count = 0U;
+    printf("\r\nTDOA CONSISTENCY TEST:\r\n");
+
+    printf("M1-M2-M4: direct=%.3f  via=%.3f  error=%.3f\r\n",
+           doa_lag[0][3],
+           doa_lag[0][1] + doa_lag[1][3],
+           GetTDOAConsistencyError(0, 1, 3));
+
+    printf("M2-M3-M4: direct=%.3f  via=%.3f  error=%.3f\r\n",
+           doa_lag[1][3],
+           doa_lag[1][2] + doa_lag[2][3],
+           GetTDOAConsistencyError(1, 2, 3));
+
+    printf("M1-M2-M3: direct=%.3f  via=%.3f  error=%.3f\r\n",
+           doa_lag[0][2],
+           doa_lag[0][1] + doa_lag[1][2],
+           GetTDOAConsistencyError(0, 1, 2));
+    for (uint32_t a = 0U; a < DOA_NUM_MICS; a++)
+    {
+        for (uint32_t b = a + 1U; b < DOA_NUM_MICS; b++)
+        {
+            if (doa_pair_valid[a][b])
+            {
+                valid_pair_count++;
+            }
+        }
+    }
+    for (uint32_t angle_index = 0U;
+         angle_index < DOA_NUM_ANGLES;
+         angle_index++)
+    {
+        float angle_deg =
+            (float)angle_index * DOA_ANGLE_STEP_DEG;
+
+        float angle_rad =
+            angle_deg * (float)M_PI / 180.0f;
+
+        /*
+         * Unit vector pointing FROM microphone array
+         * TOWARD the sound source.
+         */
+        float source_x = cosf(angle_rad);
+        float source_y = sinf(angle_rad);
+
+        float total_error = 0.0f;
+
+        for (uint32_t a = 0U; a < DOA_NUM_MICS; a++)
+        {
+            for (uint32_t b = a + 1U;
+                 b < DOA_NUM_MICS;
+                 b++)
+            {
+                if (!doa_pair_valid[a][b])
+                {
+                    continue;
+                }
+                /*
+                 * Predicted arrival-time difference:
+                 *
+                 * TDOA = -(p_b - p_a) dot source / c
+                 *
+                 * Convert seconds -> samples.
+                 */
+                float dx =
+                    doa_mic_x[b] - doa_mic_x[a];
+
+                float dy =
+                    doa_mic_y[b] - doa_mic_y[a];
+
+                float predicted_tdoa_samples =
+                    -(
+                        dx * source_x +
+                        dy * source_y
+                     )
+                    / SOUND_SPEED_MPS
+                    * AUDIO_SAMPLE_RATE;
+
+                float measured_tdoa_samples = (float)doa_lag[a][b];
+                float error = measured_tdoa_samples - predicted_tdoa_samples;
+
+                float weight = doa_peak[a][b];
+
+                if (weight < 0.0f)
+                {
+                    weight = 0.0f;
+                }
+
+                total_error += error * error * weight;
+            }
+        }
+
+        if (total_error < best_error)
+        {
+            best_error = total_error;
+            best_angle_deg = angle_deg;
+        }
+    }
+
+    printf("\r\n");
+    printf("========================================\r\n");
+    printf("              DOA RESULT\r\n");
+    printf("========================================\r\n");
+
+    printf("Estimated angle = %.1f degrees\r\n",
+           best_angle_deg);
+
+    printf("DOA error       = %.3f samples RMS\r\n",
+           sqrtf(best_error / 10.0f));
+    if (valid_pair_count < 4U)
+    {
+        printf("\r\n");
+        printf("========================================\r\n");
+        printf("              DOA REJECTED\r\n");
+        printf("========================================\r\n");
+        printf("Not enough valid TDOA pairs: %lu\r\n",
+               (unsigned long)valid_pair_count);
+        printf("========================================\r\n");
+        return;
+    }
+
+    printf("========================================\r\n");
+}
+/* ============================================================
+ * SYSTEM CLOCK
+ * ============================================================ */
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+
+    __HAL_PWR_VOLTAGESCALING_CONFIG(
+        PWR_REGULATOR_VOLTAGE_SCALE1
+    );
+
+    RCC_OscInitStruct.OscillatorType =
+        RCC_OSCILLATORTYPE_HSE;
+
+    RCC_OscInitStruct.HSEState =
+        RCC_HSE_ON;
+
+    RCC_OscInitStruct.PLL.PLLState =
+        RCC_PLL_ON;
+
+    RCC_OscInitStruct.PLL.PLLSource =
+        RCC_PLLSOURCE_HSE;
+
+    RCC_OscInitStruct.PLL.PLLM = 25;
+    RCC_OscInitStruct.PLL.PLLN = 200;
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+    RCC_OscInitStruct.PLL.PLLQ = 4;
+
+    if (HAL_RCC_OscConfig(
+            &RCC_OscInitStruct
+        ) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType =
+        RCC_CLOCKTYPE_HCLK |
+        RCC_CLOCKTYPE_SYSCLK |
+        RCC_CLOCKTYPE_PCLK1 |
+        RCC_CLOCKTYPE_PCLK2;
+
+    RCC_ClkInitStruct.SYSCLKSource =
+        RCC_SYSCLKSOURCE_PLLCLK;
+
+    RCC_ClkInitStruct.AHBCLKDivider =
+        RCC_SYSCLK_DIV1;
+
+    RCC_ClkInitStruct.APB1CLKDivider =
+        RCC_HCLK_DIV2;
+
+    RCC_ClkInitStruct.APB2CLKDivider =
+        RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(
+            &RCC_ClkInitStruct,
+            FLASH_LATENCY_3
+        ) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * I2S PERIPHERAL CLOCK
+ * ============================================================ */
+
+void PeriphCommonClock_Config(void)
+{
+    RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+    PeriphClkInit.PeriphClockSelection =
+        RCC_PERIPHCLK_I2S;
+
+    PeriphClkInit.PLLI2S.PLLI2SN = 192;
+    PeriphClkInit.PLLI2S.PLLI2SM = 25;
+    PeriphClkInit.PLLI2S.PLLI2SR = 2;
+
+    if (HAL_RCCEx_PeriphCLKConfig(
+            &PeriphClkInit
+        ) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * I2S2
+ * ============================================================ */
+
+static void MX_I2S2_Init(void)
+{
+    hi2s2.Instance = SPI2;
+
+    hi2s2.Init.Mode =
+        I2S_MODE_MASTER_RX;
+
+    hi2s2.Init.Standard =
+        I2S_STANDARD_PHILIPS;
+
+    hi2s2.Init.DataFormat =
+        I2S_DATAFORMAT_24B;
+
+    hi2s2.Init.MCLKOutput =
+        I2S_MCLKOUTPUT_DISABLE;
+
+    hi2s2.Init.AudioFreq =
+        I2S_AUDIOFREQ_16K;
+
+    hi2s2.Init.CPOL =
+        I2S_CPOL_LOW;
+
+    hi2s2.Init.ClockSource =
+        I2S_CLOCK_PLL;
+
+    hi2s2.Init.FullDuplexMode =
+        I2S_FULLDUPLEXMODE_DISABLE;
+
+    if (HAL_I2S_Init(&hi2s2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * I2S3
+ * ============================================================ */
+
+static void MX_I2S3_Init(void)
+{
+    hi2s3.Instance = SPI3;
+
+    hi2s3.Init.Mode =
+        I2S_MODE_SLAVE_RX;
+
+    hi2s3.Init.Standard =
+        I2S_STANDARD_PHILIPS;
+
+    hi2s3.Init.DataFormat =
+        I2S_DATAFORMAT_24B;
+
+    hi2s3.Init.MCLKOutput =
+        I2S_MCLKOUTPUT_DISABLE;
+
+    hi2s3.Init.AudioFreq =
+        I2S_AUDIOFREQ_16K;
+
+    hi2s3.Init.CPOL =
+        I2S_CPOL_LOW;
+
+    hi2s3.Init.ClockSource =
+        I2S_CLOCK_PLL;
+
+    hi2s3.Init.FullDuplexMode =
+        I2S_FULLDUPLEXMODE_DISABLE;
+
+    if (HAL_I2S_Init(&hi2s3) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * I2S1
+ * ============================================================ */
+
+static void MX_I2S1_Init(void)
+{
+    hi2s1.Instance = SPI1;
+
+    hi2s1.Init.Mode =
+        I2S_MODE_MASTER_RX;
+
+    hi2s1.Init.Standard =
+        I2S_STANDARD_PHILIPS;
+
+    hi2s1.Init.DataFormat =
+        I2S_DATAFORMAT_24B;
+
+    hi2s1.Init.MCLKOutput =
+        I2S_MCLKOUTPUT_DISABLE;
+
+    hi2s1.Init.AudioFreq =
+        I2S_AUDIOFREQ_16K;
+
+    hi2s1.Init.CPOL =
+        I2S_CPOL_LOW;
+
+    hi2s1.Init.ClockSource =
+        I2S_CLOCK_PLL;
+
+    hi2s1.Init.FullDuplexMode =
+        I2S_FULLDUPLEXMODE_DISABLE;
+
+    if (HAL_I2S_Init(&hi2s1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * USART1
+ * ============================================================ */
+
+static void MX_USART1_UART_Init(void)
+{
+    huart1.Instance = USART1;
+
+    huart1.Init.BaudRate = 115200;
+
+    huart1.Init.WordLength =
+        UART_WORDLENGTH_8B;
+
+    huart1.Init.StopBits =
+        UART_STOPBITS_1;
+
+    huart1.Init.Parity =
+        UART_PARITY_NONE;
+
+    huart1.Init.Mode =
+        UART_MODE_TX_RX;
+
+    huart1.Init.HwFlowCtl =
+        UART_HWCONTROL_NONE;
+
+    huart1.Init.OverSampling =
+        UART_OVERSAMPLING_16;
+
+    if (HAL_UART_Init(&huart1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/* ============================================================
+ * DMA
+ * ============================================================ */
+
+static void MX_DMA_Init(void)
+{
+    __HAL_RCC_DMA1_CLK_ENABLE();
+    __HAL_RCC_DMA2_CLK_ENABLE();
+
+    HAL_NVIC_SetPriority(
+        DMA1_Stream3_IRQn,
+        0,
+        0
+    );
+
+    HAL_NVIC_EnableIRQ(
+        DMA1_Stream3_IRQn
+    );
+    HAL_NVIC_SetPriority(
+        DMA1_Stream0_IRQn,
+        0,
+        0
+    );
+
+    HAL_NVIC_EnableIRQ(
+        DMA1_Stream0_IRQn
+    );
+
+    HAL_NVIC_SetPriority(
+        DMA2_Stream0_IRQn,
+        0,
+        0
+    );
+
+    HAL_NVIC_EnableIRQ(
+        DMA2_Stream0_IRQn
+    );
+}
+
+/* ============================================================
+ * GPIO
+ * ============================================================ */
+
+static void MX_GPIO_Init(void)
+{
+    __HAL_RCC_GPIOH_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+}
+
+void HAL_I2S_RxHalfCpltCallback(I2S_HandleTypeDef *hi2s)
+{
+    if (hi2s->Instance == SPI2)
+    {
+        i2s2_half_ready = 1U;
+    }
+    else if (hi2s->Instance == SPI3)
+    {
+        i2s3_half_ready = 1U;
+    }
+    else if (hi2s->Instance == SPI1)
+       {
+           i2s1_half_ready = 1U;
+       }
+}
+
+void HAL_I2S_RxCpltCallback(I2S_HandleTypeDef *hi2s)
+{
+    if (hi2s->Instance == SPI2)
+    {
+        i2s2_full_ready = 1U;
+    }
+    else if (hi2s->Instance == SPI3)
+    {
+        i2s3_full_ready = 1U;
+    }
+    else if (hi2s->Instance == SPI1)
+       {
+           i2s1_full_ready = 1U;
+       }
+}
+/* ============================================================
+ * I2S ERROR
+ * ============================================================ */
+
+void HAL_I2S_ErrorCallback(
+    I2S_HandleTypeDef *hi2s
+)
+{
+    if (hi2s->Instance == SPI2 ||
+        hi2s->Instance == SPI3 ||
+        hi2s->Instance == SPI1)
+    {
+        i2s_error = 1U;
+    }
+}
+
+/* ============================================================
+ * printf -> UART1
+ * ============================================================ */
+
+int _write(
+    int file,
+    char *ptr,
+    int len
+)
+{
+    (void)file;
+
+    HAL_UART_Transmit(
+        &huart1,
+        (uint8_t *)ptr,
+        (uint16_t)len,
+        HAL_MAX_DELAY
+    );
+
+    return len;
+}
+
+/* ============================================================
+ * ERROR HANDLER
+ * ============================================================ */
+
+void Error_Handler(void)
+{
+    __disable_irq();
+
+    while (1)
+    {
+    }
+}
+
+/* ============================================================
+ * ASSERT FAILED
+ * ============================================================ */
+
+#ifdef USE_FULL_ASSERT
+
+void assert_failed(uint8_t *file, uint32_t line)
+{
+    (void)file;
+    (void)line;
+}
+
+#endif
